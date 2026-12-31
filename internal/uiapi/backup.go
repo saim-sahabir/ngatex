@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"time"
 
@@ -13,7 +14,14 @@ import (
 	"github.com/saim-sahabir/ngatex/internal/storage"
 )
 
-var backupMu sync.Mutex
+var (
+	backupMu            sync.Mutex
+	backupFilenameRegex = regexp.MustCompile(`^ngatex_backup_[0-9]{8}_[0-9]{6}\.db$`)
+)
+
+func isValidBackupFilename(filename string) bool {
+	return filename != "" && filepath.Base(filename) == filename && backupFilenameRegex.MatchString(filename)
+}
 
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 	files, err := filepath.Glob("ngatex_backup_*.db")
@@ -79,7 +87,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	backupName := fmt.Sprintf("ngatex_backup_%s.db", timestamp)
 
 	if dsn == ":memory:" {
-		if err := os.WriteFile(backupName, []byte("in-memory db backup"), 0644); err != nil {
+		if err := os.WriteFile(backupName, []byte("in-memory db backup"), 0600); err != nil {
 			respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to write backup file: %v", err))
 			return
 		}
@@ -89,7 +97,7 @@ func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to read database: %v", err))
 			return
 		}
-		if err := os.WriteFile(backupName, data, 0644); err != nil {
+		if err := os.WriteFile(backupName, data, 0600); err != nil {
 			respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to write backup file: %v", err))
 			return
 		}
@@ -113,8 +121,8 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// path-traversal guard & filename format validation
-	matched, err := filepath.Match("ngatex_backup_*.db", filename)
-	if err != nil || !matched {
+	// Strict path-traversal guard & exact timestamped filename validation
+	if !isValidBackupFilename(filename) {
 		respondError(w, http.StatusBadRequest, "invalid backup filename")
 		return
 	}
@@ -169,7 +177,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 	_ = os.Remove(dsn + "-wal")
 	_ = os.Remove(dsn + "-shm")
 
-	if err := os.WriteFile(dsn, data, 0644); err != nil {
+	if err := os.WriteFile(dsn, data, 0600); err != nil {
 		_ = s.store.Init(r.Context(), storage.Config{Driver: driver, DSN: dsn})
 		respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to restore database: %v", err))
 		return
@@ -197,8 +205,8 @@ func (s *Server) handleDeleteBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	matched, err := filepath.Match("ngatex_backup_*.db", filename)
-	if err != nil || !matched {
+	// Strict path-traversal guard & exact timestamped filename validation
+	if !isValidBackupFilename(filename) {
 		respondError(w, http.StatusBadRequest, "invalid backup filename")
 		return
 	}

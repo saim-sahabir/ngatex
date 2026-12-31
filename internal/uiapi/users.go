@@ -112,14 +112,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	var secret string = "ngatex-admin-secret-key"
-	if s.configMgr != nil {
-		secret = s.configMgr.Get().Auth.JWT.Secret
-	}
-	if secret == "" {
-		secret = "ngatex-admin-secret-key"
-	}
-	jwtAuth := auth.NewJWTAuthenticator(auth.JWTConfig{Secret: secret})
+	jwtAuth := auth.NewJWTAuthenticator(auth.JWTConfig{Secret: s.jwtSecret()})
 	token, _ := jwtAuth.CreateToken(map[string]interface{}{
 		"sub":  user.ID,
 		"name": user.Username,
@@ -160,14 +153,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var secret string = "ngatex-admin-secret-key"
-	if s.configMgr != nil {
-		secret = s.configMgr.Get().Auth.JWT.Secret
-	}
-	if secret == "" {
-		secret = "ngatex-admin-secret-key"
-	}
-	jwtAuth := auth.NewJWTAuthenticator(auth.JWTConfig{Secret: secret})
+	jwtAuth := auth.NewJWTAuthenticator(auth.JWTConfig{Secret: s.jwtSecret()})
 	token, _ := jwtAuth.CreateToken(map[string]interface{}{
 		"sub":  user.ID,
 		"name": user.Username,

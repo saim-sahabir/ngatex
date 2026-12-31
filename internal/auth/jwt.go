@@ -80,10 +80,30 @@ func (j *JWTAuthenticator) Authenticate(_ context.Context, r *http.Request) (*Id
 	return identity, nil
 }
 
-// validateToken performs HS256 JWT validation.
+// validateToken performs strict HS256 JWT validation.
 func (j *JWTAuthenticator) validateToken(token string) (map[string]interface{}, error) {
+	if len(j.secret) == 0 {
+		return nil, errors.New("jwt: signing secret is not configured")
+	}
+
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
+		return nil, ErrTokenInvalid
+	}
+
+	// Decode and strictly validate JWT header to prevent alg=none / algorithm confusion.
+	headerBytes, err := base64URLDecode(parts[0])
+	if err != nil {
+		return nil, ErrTokenInvalid
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil {
+		return nil, ErrTokenInvalid
+	}
+	if header.Alg == "" || !strings.EqualFold(header.Alg, j.algorithm) || strings.EqualFold(header.Alg, "none") {
 		return nil, ErrTokenInvalid
 	}
 
@@ -110,19 +130,27 @@ func (j *JWTAuthenticator) validateToken(token string) (map[string]interface{}, 
 		return nil, fmt.Errorf("jwt: parse claims: %w", err)
 	}
 
-	// Check expiration.
+	now := time.Now().Unix()
+
+	// Check expiration (exp).
 	if exp, ok := claims["exp"].(float64); ok {
-		if time.Now().Unix() > int64(exp) {
+		if now > int64(exp) {
 			return nil, ErrTokenExpired
 		}
 	}
 
-	// Check issuer.
+	// Check not-before (nbf) if present.
+	if nbf, ok := claims["nbf"].(float64); ok {
+		if now < int64(nbf) {
+			return nil, ErrTokenInvalid
+		}
+	}
+
+	// Enforce issuer when configured (missing or mismatched iss must fail).
 	if j.issuer != "" {
-		if iss, ok := claims["iss"].(string); ok {
-			if iss != j.issuer {
-				return nil, errors.New("jwt: issuer mismatch")
-			}
+		iss, ok := claims["iss"].(string)
+		if !ok || iss != j.issuer {
+			return nil, errors.New("jwt: issuer mismatch")
 		}
 	}
 
@@ -139,6 +167,9 @@ func (j *JWTAuthenticator) computeHS256(input string) (string, error) {
 
 // CreateToken creates a signed HS256 JWT token. Useful for testing and bootstrapping.
 func (j *JWTAuthenticator) CreateToken(claims map[string]interface{}) (string, error) {
+	if len(j.secret) == 0 {
+		return "", errors.New("jwt: signing secret is not configured")
+	}
 	header := map[string]string{"alg": "HS256", "typ": "JWT"}
 	headerJSON, _ := json.Marshal(header)
 	claimsJSON, _ := json.Marshal(claims)

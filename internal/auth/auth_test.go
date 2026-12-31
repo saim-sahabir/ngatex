@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -217,5 +219,98 @@ func TestIdentityContext(t *testing.T) {
 	got2 := IdentityFromContext(context.Background())
 	if got2 != nil {
 		t.Error("expected nil from empty context")
+	}
+}
+
+func TestPasswordHashBcryptAndLegacySHA256(t *testing.T) {
+	pw := "StrongPass!2026"
+	h1 := HashPassword(pw)
+	h2 := HashPassword(pw)
+
+	if h1 == "" || h1 == h2 {
+		t.Fatalf("expected unique salted bcrypt hashes, got %q and %q", h1, h2)
+	}
+	if !CheckPasswordHash(pw, h1) {
+		t.Error("expected bcrypt password check to succeed")
+	}
+	if CheckPasswordHash("wrong-password", h1) {
+		t.Error("expected bcrypt password check to fail on wrong password")
+	}
+
+	// Legacy unsalted SHA-256 hash of "legacy123" must remain verifiable.
+	legacySum := sha256.Sum256([]byte("legacy123"))
+	legacyHash := hex.EncodeToString(legacySum[:])
+	if !CheckPasswordHash("legacy123", legacyHash) {
+		t.Error("expected legacy SHA-256 password hash to remain verifiable")
+	}
+	if CheckPasswordHash("wrong", legacyHash) {
+		t.Error("expected wrong password to fail legacy SHA-256 check")
+	}
+}
+
+func TestJWTAlgorithmNoneAndHeaderValidation(t *testing.T) {
+	jwtAuth := NewJWTAuthenticator(JWTConfig{Secret: "super-secret"})
+
+	// Craft a token with alg="none" signed using the same HMAC key to verify header enforcement.
+	noneHeader := base64URLEncode([]byte(`{"alg":"none","typ":"JWT"}`))
+	payload := base64URLEncode([]byte(`{"sub":"attacker","role":"SuperAdmin"}`))
+	signingInput := noneHeader + "." + payload
+	sig, _ := jwtAuth.computeHS256(signingInput)
+	forged := signingInput + "." + sig
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer "+forged)
+	if _, err := jwtAuth.Authenticate(context.Background(), req); err != ErrTokenInvalid {
+		t.Errorf("expected ErrTokenInvalid for alg=none token, got %v", err)
+	}
+}
+
+func TestJWTEmptySecretRejected(t *testing.T) {
+	jwtAuth := NewJWTAuthenticator(JWTConfig{Secret: ""})
+	if _, err := jwtAuth.CreateToken(map[string]interface{}{"sub": "u1"}); err == nil {
+		t.Error("expected CreateToken to fail when secret is empty")
+	}
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer a.b.c")
+	if _, err := jwtAuth.Authenticate(context.Background(), req); err == nil {
+		t.Error("expected Authenticate to fail when secret is empty")
+	}
+}
+
+func TestJWTMissingIssuerAndFutureNBF(t *testing.T) {
+	jwtAuth := NewJWTAuthenticator(JWTConfig{
+		Secret: "secret-key",
+		Issuer: "expected-issuer",
+	})
+
+	// Token missing iss claim must be rejected when issuer is configured.
+	noIssToken, err := jwtAuth.CreateToken(map[string]interface{}{
+		"sub": "u1",
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+	})
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Authorization", "Bearer "+noIssToken)
+	if _, err := jwtAuth.Authenticate(context.Background(), req); err == nil {
+		t.Error("expected error when required iss claim is missing")
+	}
+
+	// Token with future nbf must be rejected.
+	futureNBFToken, err := jwtAuth.CreateToken(map[string]interface{}{
+		"sub": "u1",
+		"iss": "expected-issuer",
+		"nbf": float64(time.Now().Add(10 * time.Minute).Unix()),
+		"exp": float64(time.Now().Add(time.Hour).Unix()),
+	})
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	req2 := httptest.NewRequest("GET", "/", nil)
+	req2.Header.Set("Authorization", "Bearer "+futureNBFToken)
+	if _, err := jwtAuth.Authenticate(context.Background(), req2); err != ErrTokenInvalid {
+		t.Errorf("expected ErrTokenInvalid for future nbf, got %v", err)
 	}
 }

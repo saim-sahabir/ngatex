@@ -4,6 +4,8 @@
 package uiapi
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -23,6 +25,9 @@ import (
 	"github.com/saim-sahabir/ngatex/internal/storage"
 )
 
+// maxAPIRequestBodyBytes caps JSON request bodies on Admin API endpoints (2 MiB).
+const maxAPIRequestBodyBytes = 2 << 20
+
 // Server is the management API server.
 type Server struct {
 	store              storage.Provider
@@ -31,6 +36,7 @@ type Server struct {
 	registry           *features.Registry
 	authChain          *auth.Chain
 	logger             *slog.Logger
+	ephemeralSecret    string
 	onServerPortChange func(host string, port int, adminPort int)
 	router             chi.Router
 }
@@ -46,16 +52,40 @@ type ServerConfig struct {
 	OnServerPortChange func(host string, port int, adminPort int)
 }
 
+// generateEphemeralSecret returns a cryptographically random 32-byte hex secret.
+func generateEphemeralSecret() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		// Fall back to nanosecond entropy only if OS CSPRNG fails unexpectedly.
+		return fmt.Sprintf("ephemeral-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+// jwtSecret returns the configured JWT signing secret or the per-process ephemeral secret.
+func (s *Server) jwtSecret() string {
+	if s.configMgr != nil {
+		if secret := s.configMgr.Get().Auth.JWT.Secret; secret != "" {
+			return secret
+		}
+	}
+	return s.ephemeralSecret
+}
+
 // NewServer creates a new management API server.
 func NewServer(cfg ServerConfig) *Server {
+	ephemeralSecret := generateEphemeralSecret()
 	authChain := cfg.AuthChain
 	if authChain == nil {
-		var secret string = "ngatex-admin-secret-key"
+		var secret string
 		if cfg.ConfigMgr != nil {
 			secret = cfg.ConfigMgr.Get().Auth.JWT.Secret
 		}
 		if secret == "" {
-			secret = "ngatex-admin-secret-key"
+			secret = ephemeralSecret
+			if cfg.Logger != nil {
+				cfg.Logger.Warn("auth.jwt.secret is not configured; using ephemeral random signing key for this session")
+			}
 		}
 		jwtAuth := auth.NewJWTAuthenticator(auth.JWTConfig{Secret: secret})
 		authChain = auth.NewChain(jwtAuth)
@@ -67,6 +97,7 @@ func NewServer(cfg ServerConfig) *Server {
 		registry:           cfg.Registry,
 		authChain:          authChain,
 		logger:             cfg.Logger,
+		ephemeralSecret:    ephemeralSecret,
 		onServerPortChange: cfg.OnServerPortChange,
 	}
 	if cfg.ConfigMgr != nil {
@@ -95,6 +126,8 @@ func (s *Server) buildRouter() chi.Router {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(securityHeaders)
+	r.Use(limitAPIRequestBody)
 	r.Use(jsonContentType)
 
 	// Serve embedded web dashboard at root.
@@ -234,6 +267,27 @@ func (s *Server) buildRouter() chi.Router {
 }
 
 // --- Middleware & Helper Functions ---
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func limitAPIRequestBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") && r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxAPIRequestBodyBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func jsonContentType(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
